@@ -13,11 +13,58 @@ st.set_page_config(
 
 data_file = "main_data.csv"
 THRESHOLD_GB3095 = 75.0
+NUMERIC_COLS = ["PM2.5", "PM10", "SO2", "NO2", "CO", "O3", "TEMP", "PRES", "DEWP", "RAIN", "WSPM"]
+USE_COLS = ["station", "season", *NUMERIC_COLS]
+BINS = [0, 35, 75, 150, float("inf")]
+CAT_LABELS = ["Sangat Baik", "Sedang", "Tidak Sehat", "Berbahaya"]
 
 
 @st.cache_data
 def load_data(path: str) -> pd.DataFrame:
-    return pd.read_csv(path)
+    # Baca kolom terpakai saja dengan dtype ringan agar cold start dan RAM lebih hemat.
+    dtypes = {col: "float32" for col in NUMERIC_COLS}
+    dtypes["station"] = "category"
+    dtypes["season"] = "category"
+    return pd.read_csv(path, usecols=USE_COLS, dtype=dtypes)
+
+
+@st.cache_data
+def compute_aggregates(_df: pd.DataFrame, stations_key: tuple, seasons_key: tuple):
+    filtered = _df[_df["station"].isin(stations_key) & _df["season"].isin(seasons_key)]
+    if filtered.empty:
+        return None
+
+    season_order = [s for s in ["Winter", "Spring", "Summer", "Autumn"] if s in seasons_key]
+    pm25_season = filtered.groupby("season", observed=True)["PM2.5"].mean().reindex(season_order).dropna()
+    pm25_station = filtered.groupby("station", observed=True)["PM2.5"].mean().sort_values(ascending=True).dropna()
+
+    corr_cols = [c for c in NUMERIC_COLS if c in filtered.columns]
+    corr_matrix = filtered[corr_cols].corr()
+
+    wspm_pm25 = None
+    if "WSPM" in filtered.columns:
+        wspm_bin = pd.cut(filtered["WSPM"], bins=[0, 1, 2, 4, 6, 15], labels=["0-1", "1-2", "2-4", "4-6", ">6"])
+        wspm_pm25 = filtered.groupby(wspm_bin, observed=True)["PM2.5"].mean().dropna()
+
+    station_avg = pm25_station.reset_index()
+    station_avg.columns = ["Stasiun", "Rata-rata PM2.5 (µg/m³)"]
+    station_avg["Rata-rata PM2.5 (µg/m³)"] = station_avg["Rata-rata PM2.5 (µg/m³)"].round(2)
+    station_avg["Kategori"] = pd.cut(station_avg["Rata-rata PM2.5 (µg/m³)"], bins=BINS, labels=CAT_LABELS)
+    station_avg = station_avg.sort_values("Rata-rata PM2.5 (µg/m³)", ascending=False)
+
+    return {
+        "row_count": len(filtered),
+        "avg_pm25": float(filtered["PM2.5"].mean()),
+        "avg_pm10": float(filtered["PM10"].mean()),
+        "avg_co": float(filtered["CO"].mean()),
+        "n_stations": int(filtered["station"].nunique()),
+        "exceed_pct": float((filtered["PM2.5"] > THRESHOLD_GB3095).mean() * 100),
+        "pm25_season": pm25_season,
+        "pm25_station": pm25_station,
+        "corr_matrix": corr_matrix,
+        "wspm_pm25": wspm_pm25,
+        "station_avg": station_avg,
+    }
 
 
 with st.sidebar:
@@ -479,7 +526,7 @@ plt.rcParams.update(
         "axes.spines.top": False,
         "axes.spines.right": False,
         "font.family": "sans-serif",
-        "figure.dpi": 130,
+        "figure.dpi": 100,
     }
 )
 
@@ -539,17 +586,18 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-filtered_df = df[df["station"].isin(selected_station) & df["season"].isin(selected_season)]
+agg = compute_aggregates(df, tuple(sorted(selected_station)), tuple(sorted(selected_season)))
 
-if filtered_df.empty:
+if agg is None:
     st.warning("Tidak ada data untuk kombinasi filter saat ini. Pilih minimal satu stasiun dan satu musim di sidebar.")
     st.stop()
 
-avg_pm25 = filtered_df["PM2.5"].mean()
-avg_pm10 = filtered_df["PM10"].mean()
-avg_co = filtered_df["CO"].mean()
-n_stations = int(filtered_df["station"].nunique())
-exceed_pct = (filtered_df["PM2.5"] > THRESHOLD_GB3095).mean() * 100
+avg_pm25 = agg["avg_pm25"]
+avg_pm10 = agg["avg_pm10"]
+avg_co = agg["avg_co"]
+n_stations = agg["n_stations"]
+exceed_pct = agg["exceed_pct"]
+row_count = agg["row_count"]
 delta_limit = avg_pm25 - THRESHOLD_GB3095
 
 st.markdown(
@@ -563,7 +611,7 @@ st.markdown(
     <div class="metric-block primary">
         <div class="metric-label">Jam &gt; 75 µg/m³</div>
         <div class="metric-value">{exceed_pct:.1f}%</div>
-        <div class="metric-note">dari {len(filtered_df):,} baris terpilih</div>
+        <div class="metric-note">dari {row_count:,} baris terpilih</div>
     </div>
     <div class="metric-block secondary">
         <div class="metric-label">Rata-rata PM10</div>
@@ -586,8 +634,7 @@ st.markdown('<div class="section-head"><h2 class="section-title">Tren PM2.5 Berd
 
 col_l, col_r = st.columns(2, gap="large")
 
-season_order = [s for s in ["Winter", "Spring", "Summer", "Autumn"] if s in selected_season]
-pm25_season = filtered_df.groupby("season")["PM2.5"].mean().reindex(season_order).dropna()
+pm25_season = agg["pm25_season"]
 
 with col_l:
     fig, ax = plt.subplots(figsize=(6, 3.8))
@@ -628,10 +675,8 @@ with col_l:
     st.pyplot(fig, use_container_width=True)
     plt.close(fig)
 
-pm25_station = filtered_df.groupby("station")["PM2.5"].mean().sort_values(ascending=True)
-bins = [0, 35, 75, 150, float("inf")]
-cat_labels = ["Sangat Baik", "Sedang", "Tidak Sehat", "Berbahaya"]
-categories = pd.cut(pm25_station.values, bins=bins, labels=cat_labels)
+pm25_station = agg["pm25_station"]
+categories = pd.cut(pm25_station.values, bins=BINS, labels=CAT_LABELS)
 bar_colors = [STATION_COLORS.get(str(c), tokens["text_muted"]) for c in categories]
 
 with col_r:
@@ -685,8 +730,7 @@ st.info(
 st.markdown('<div class="section-head"><h2 class="section-title">Faktor Meteorologi &amp; Korelasi PM2.5</h2></div>', unsafe_allow_html=True)
 
 col_a, col_b = st.columns([1.2, 0.8], gap="large")
-corr_cols = [c for c in ["PM2.5", "PM10", "SO2", "NO2", "CO", "O3", "TEMP", "PRES", "DEWP", "RAIN", "WSPM"] if c in filtered_df.columns]
-corr_matrix = filtered_df[corr_cols].corr()
+corr_matrix = agg["corr_matrix"]
 
 with col_a:
     fig, ax = plt.subplots(figsize=(7, 5.0))
@@ -720,9 +764,8 @@ wspm_corr = float(corr_matrix.loc["PM2.5", "WSPM"]) if "WSPM" in corr_matrix.col
 co_corr = float(corr_matrix.loc["PM2.5", "CO"]) if "CO" in corr_matrix.columns else float("nan")
 
 with col_b:
-    if "WSPM" in filtered_df.columns:
-        wspm_bin = pd.cut(filtered_df["WSPM"], bins=[0, 1, 2, 4, 6, 15], labels=["0-1", "1-2", "2-4", "4-6", ">6"])
-        wspm_pm25 = filtered_df.groupby(wspm_bin, observed=True)["PM2.5"].mean().dropna()
+    wspm_pm25 = agg["wspm_pm25"]
+    if wspm_pm25 is not None and not wspm_pm25.empty:
         fig, ax = plt.subplots(figsize=(5, 5.0))
         fig.patch.set_facecolor(tokens["bg"])
         wspm_colors = ["#dc2626", "#ea580c", "#d97706", "#3b82f6", "#1d4ed8"][: len(wspm_pm25)]
@@ -763,11 +806,7 @@ st.info(
 
 st.markdown('<div class="section-head"><h2 class="section-title">Kategori Kualitas Udara per Stasiun</h2></div>', unsafe_allow_html=True)
 
-station_avg = filtered_df.groupby("station")["PM2.5"].mean().reset_index()
-station_avg.columns = ["Stasiun", "Rata-rata PM2.5 (µg/m³)"]
-station_avg["Rata-rata PM2.5 (µg/m³)"] = station_avg["Rata-rata PM2.5 (µg/m³)"].round(2)
-station_avg["Kategori"] = pd.cut(station_avg["Rata-rata PM2.5 (µg/m³)"], bins=bins, labels=cat_labels)
-station_avg = station_avg.sort_values("Rata-rata PM2.5 (µg/m³)", ascending=False)
+station_avg = agg["station_avg"]
 
 col_t, col_s = st.columns([1.4, 0.6], gap="large")
 
